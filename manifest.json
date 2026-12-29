@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Research Library Paper Importer",
-  "version": "0.8.6",
+  "version": "0.8.7",
   "description": "Import local research papers and supplementary files into Zotero as linked attachments.",
   "homepage_url": "https://github.com/Royychinn/research-library-paper-importer",
   "author": "Royychinn",

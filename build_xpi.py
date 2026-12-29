@@ -64,6 +64,7 @@ def validate_sources() -> dict:
     for rel in JS_FILES:
         subprocess.run(["node", "--check", str(ROOT / rel)], check=True)
     subprocess.run(["node", str(ROOT / "tests" / "test-paper-importer.js")], check=True)
+    subprocess.run(["node", str(ROOT / "tests" / "test-import-safety.js")], check=True)
     subprocess.run(["node", str(ROOT / "tests" / "test-file-picker.js")], check=True)
     return manifest
 
@@ -93,10 +94,7 @@ def write_updates_manifest(manifest: dict, digest: str) -> None:
             }
         }
     }
-    UPDATES_TEMP_OUT.write_text(
-        json.dumps(document, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    UPDATES_TEMP_OUT.write_bytes((json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
     UPDATES_TEMP_OUT.replace(UPDATES_OUT)
 
 

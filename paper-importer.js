@@ -331,12 +331,24 @@ ResearchLibraryPaperImporter = {
   async renameSelectedItemAttachments(window) {
     try {
       const parents = this.getSelectedParentItems(window);
+      const seen = new Set();
+      const shared = new Set();
+      for (const path of await this.existingLinkedFilePaths()) {
+        const key = this.normalizePath(path);
+        if (seen.has(key)) shared.add(key);
+        seen.add(key);
+      }
       const prepared = [];
       for (const parent of parents) {
-        prepared.push({
-          parent,
-          ...(await this.fileAttachmentInfos(parent))
+        const { attachments, skipped } = await this.fileAttachmentInfos(parent);
+        // Pick the primary before filtering so a shared PDF's supplement isn't promoted.
+        const primary = this.pickPrimaryAttachmentForRename(attachments);
+        const available = attachments.filter(({ item, path }) => {
+          if (!shared.has(this.normalizePath(path))) return true;
+          skipped.push({ attachmentKey: item.key, attachmentID: item.id, path, reason: "shared_linked_path" });
+          return false;
         });
+        prepared.push({ parent, attachments: available, primary, skipped });
       }
 
       const totalAttachments = prepared.reduce((n, row) => n + row.attachments.length, 0);
@@ -344,7 +356,7 @@ ResearchLibraryPaperImporter = {
       const preview = [
         `Selected Zotero items: ${prepared.length}`,
         `File attachments to check: ${totalAttachments}`,
-        `Missing/non-file attachments skipped: ${totalSkipped}`,
+        `Shared, missing or non-file attachments skipped: ${totalSkipped}`,
         "",
         "Preview:"
       ];
@@ -365,7 +377,7 @@ ResearchLibraryPaperImporter = {
       const totals = { renamed: 0, unchanged: 0, failed: 0, skipped: totalSkipped };
       await this.writeRunLog(runLog);
       for (const row of prepared) {
-        const result = await this.renameAttachmentsForItem(row.parent, row.attachments, row.skipped);
+        const result = await this.renameAttachmentsForItem(row.parent, row.attachments, row.skipped, row.primary);
         totals.renamed += result.renamed;
         totals.unchanged += result.unchanged;
         totals.failed += result.failed;
@@ -378,7 +390,7 @@ ResearchLibraryPaperImporter = {
         `Selected Zotero items: ${prepared.length}`,
         `Renamed files: ${totals.renamed}`,
         `Already correct/unchanged: ${totals.unchanged}`,
-        `Skipped missing/non-file: ${totals.skipped}`,
+        `Skipped shared/missing/non-file: ${totals.skipped}`,
         `Failed: ${totals.failed}`,
         "",
         `Log: ${logPath}`
@@ -430,8 +442,15 @@ ResearchLibraryPaperImporter = {
     return { attachments, skipped };
   },
 
-  async renameAttachmentsForItem(parent, attachments, skipped) {
-    const primary = this.pickPrimaryAttachmentForRename(attachments);
+  async renameFile(item, name, { unique = true, updateTitle = false } = {}) {
+    const before = item.getFilePath();
+    const result = await item.renameAttachmentFile(name, { unique, updateTitle });
+    // Zotero returns false, -1 or -2 on failure and true even for a no-op.
+    if (result !== true) throw new Error(`Rename failed (${result}): ${before} -> ${name}`);
+    return item.getFilePath() !== before;
+  },
+
+  async renameAttachmentsForItem(parent, attachments, skipped, primary = this.pickPrimaryAttachmentForRename(attachments)) {
     const ordered = [...attachments].sort((a, b) => {
       if (primary && a.item.id === primary.item.id) return -1;
       if (primary && b.item.id === primary.item.id) return 1;
@@ -451,10 +470,10 @@ ResearchLibraryPaperImporter = {
         ? this.makePrimaryFileName(parent, info.item)
         : this.makeSidecarFileName(parent, info.filename || beforeName, counters);
       try {
-        const changed = await info.item.renameAttachmentFile(desiredName, { unique: true, updateTitle: true });
+        const changed = await this.renameFile(info.item, desiredName, { updateTitle: true });
         const afterPath = info.item.getFilePath?.() || beforePath;
         const afterName = this.leafName(afterPath) || desiredName;
-        if (changed === true || beforeName !== afterName) {
+        if (changed) {
           renamed++;
         } else {
           unchanged++;
@@ -498,10 +517,14 @@ ResearchLibraryPaperImporter = {
 
   pickPrimaryAttachmentForRename(attachments) {
     const pdfs = attachments.filter((info) => this.ext(info.filename || info.path) === ".pdf");
-    if (!pdfs.length) return null;
-    const nonSidecarPdfs = pdfs.filter((info) => !this.isSidecarName(info.filename || info.path));
-    const pool = nonSidecarPdfs.length ? nonSidecarPdfs : pdfs;
+    const pool = this.primaryCandidates(pdfs, info => info.filename || info.path);
     return [...pool].sort((a, b) => (b.size || 0) - (a.size || 0))[0] || null;
+  },
+
+  primaryCandidates(pdfs, filename) {
+    const main = pdfs.filter(pdf => !this.isSidecarName(filename(pdf)));
+    // The title itself may contain "dataset" or another supplementary keyword.
+    return main.length ? main : pdfs.filter(pdf => !this.generatedSidecarKind(filename(pdf)));
   },
 
   collectDirectSupportedFiles(folderPath) {
@@ -626,7 +649,7 @@ ResearchLibraryPaperImporter = {
     const pdfs = paths.filter((path) => this.ext(path) === ".pdf");
     if (!pdfs.length) return { error: "No main PDF found." };
 
-    const candidates = pdfs.filter((path) => !this.isSidecarName(path));
+    const candidates = this.primaryCandidates(pdfs, path => path);
     if (candidates.length === 1) return { primary: candidates[0] };
 
     const pool = candidates.length ? candidates : pdfs;
@@ -648,6 +671,8 @@ ResearchLibraryPaperImporter = {
     const ready = prepared.filter((plan) => !plan.error && !plan.duplicate);
     if (!this.confirmPlans(window, prepared, mode)) return;
 
+    // Refresh after confirmation, then track this batch's new links in memory.
+    const linkedPaths = new Set((await this.existingLinkedFilePaths()).map(path => this.normalizePath(path)));
     const runLog = this.newRunLog(mode, prepared);
     const results = [];
     for (const plan of prepared) {
@@ -656,8 +681,11 @@ ResearchLibraryPaperImporter = {
         continue;
       }
       try {
-        const result = await this.executePlan(plan, { runLog });
+        const result = await this.executePlan(plan, { runLog, linkedPaths });
         results.push(result);
+        for (const file of [result.logRecord.primary, ...result.logRecord.sidecars]) {
+          linkedPaths.add(this.normalizePath(file.finalPath));
+        }
       } catch (e) {
         Zotero.logError(e);
         if (!e?.researchLibraryLogged) {
@@ -672,7 +700,7 @@ ResearchLibraryPaperImporter = {
     }
 
     const logPath = await this.writeRunLog(runLog);
-    this.alert(window, "Research Library Importer", this.formatBatchResult(prepared, ready, results, logPath));
+    this.alert(window, "Research Library Importer", this.formatBatchResult(prepared, ready, results, logPath, runLog.records));
   },
 
   async attachSupplementPathsWithPreview(window, parent, sourcePaths, ignored) {
@@ -755,9 +783,7 @@ ResearchLibraryPaperImporter = {
         await this.writeRunLog(runLog);
 
         const sidecarName = this.makeSidecarFileName(parent, file.originalFilename || this.leafName(file.path), counters);
-        if ((await item.renameAttachmentFile(sidecarName, { unique: true, updateTitle: false })) === true) {
-          renamed++;
-        }
+        if (await this.renameFile(item, sidecarName)) renamed++;
         this.updateMovedPath(file, item);
         attached.push({ item, source: file });
         await this.writeRunLog(runLog);
@@ -805,7 +831,7 @@ ResearchLibraryPaperImporter = {
       `Article name: ${plan.articleName}`,
       `Main PDF: ${this.leafName(plan.primaryPath)}`,
       `Attachments: ${plan.sidecarPaths.length}`,
-      `Already linked elsewhere: ${alreadyLinked.length}`,
+      `Already linked (keep existing paths): ${alreadyLinked.length}`,
       `Ignored: ${(plan.ignored || []).length}`,
       "",
       "This repair mode ignores duplicate checks and creates a new Zotero item.",
@@ -855,8 +881,9 @@ ResearchLibraryPaperImporter = {
   },
 
   async preparePlans(plans) {
-    const linkedPaths = new Set((await this.existingLinkedFilePaths()).map((path) => this.normalizePath(path)));
-    const hashIndex = await this.buildExistingPdfIndex();
+    const linkedFiles = await this.existingLinkedFilePaths();
+    const linkedPaths = new Set(linkedFiles.map(path => this.normalizePath(path)));
+    let hashIndex;
     const hashCache = new Map();
     const incomingPdfs = new Map();
 
@@ -866,15 +893,23 @@ ResearchLibraryPaperImporter = {
         plan.duplicate = { reason: "already_linked_same_path", path: plan.primaryPath };
         continue;
       }
+      const hash = await this.sha256Cached(plan.primaryPath, hashCache);
+      if (!hash) {
+        plan.error = "SHA-256 check failed for main PDF: " + plan.primaryPath;
+        continue;
+      }
+      if (!hashIndex) hashIndex = await this.buildExistingPdfIndex(linkedFiles);
       const duplicate = await this.findDuplicatePdf(plan.primaryPath, hashIndex, hashCache);
+      if (duplicate?.error) {
+        plan.error = duplicate.error;
+        continue;
+      }
       if (duplicate && linkedPaths.has(this.normalizePath(duplicate.path))) {
         plan.duplicate = { ...duplicate, reason: "already_linked_same_sha256" };
         continue;
       }
 
       const size = this.fileSize(plan.primaryPath);
-      const hash = await this.sha256Cached(plan.primaryPath, hashCache);
-      if (!hash) continue;
       const key = `${size}:${hash}`;
       if (incomingPdfs.has(key)) {
         plan.duplicate = {
@@ -883,6 +918,9 @@ ResearchLibraryPaperImporter = {
           sha256: hash
         };
       } else {
+        plan.skipped = (plan.sidecarPaths || [])
+          .filter(path => linkedPaths.has(this.normalizePath(path)))
+          .map(path => ({ path, reason: "already_linked_same_path" }));
         if (duplicate) {
           plan.reuseExistingPath = duplicate.path;
           const note = `Exact PDF already exists on disk; reuse existing PDF: ${duplicate.path}. Inbox copy will remain unchanged.`;
@@ -899,6 +937,7 @@ ResearchLibraryPaperImporter = {
     const duplicates = plans.filter((plan) => plan.duplicate);
     const errors = plans.filter((plan) => plan.error);
     const ignored = plans.reduce((n, plan) => n + (plan.ignored ? plan.ignored.length : 0), 0);
+    const linkedSidecars = ready.reduce((n, plan) => n + (plan.skipped?.length || 0), 0);
     const compact = (value, maxLength) => {
       const text = String(value || "").replace(/\s+/g, " ").trim();
       const characters = Array.from(text);
@@ -915,6 +954,7 @@ ResearchLibraryPaperImporter = {
       `Duplicate/known PDFs skipped: ${duplicates.length}`,
       `Needs review/errors: ${errors.length}`,
       `Ignored direct items/folders: ${ignored}`,
+      ...(linkedSidecars ? [`Already linked attachments skipped: ${linkedSidecars}`] : []),
       "",
       "Preview:"
     ];
@@ -926,7 +966,8 @@ ResearchLibraryPaperImporter = {
       } else if (plan.primarySelectionNote) {
         note = ` | note: ${compact(plan.primarySelectionNote, 18)}`;
       }
-      lines.push(`- ${compact(plan.articleName, 24)} | main: ${compact(this.leafName(plan.primaryPath), 24)} | attachments: ${plan.sidecarPaths.length}${note}`);
+      const count = plan.sidecarPaths.length - (plan.skipped?.length || 0);
+      lines.push(`- ${compact(plan.articleName, 24)} | main: ${compact(this.leafName(plan.primaryPath), 24)} | attachments: ${count}${note}`);
     }
     if (ready.length > readyLimit) lines.push(`... plus ${ready.length - readyLimit} more ready articles`);
     for (const plan of duplicates.slice(0, issueLimit)) {
@@ -946,20 +987,33 @@ ResearchLibraryPaperImporter = {
   },
 
   async executePlan(plan, options = {}) {
-    const linkedPaths = new Set((await this.existingLinkedFilePaths()).map((path) => this.normalizePath(path)));
+    const linkedPaths = options.linkedPaths || new Set((await this.existingLinkedFilePaths()).map(path => this.normalizePath(path)));
     const runLog = options.runLog || this.newRunLog(options.logStatus || "import", [plan]);
     const logRecord = await this.startOperationRecord(runLog, plan);
+    logRecord.skipped = [...(plan.skipped || [])];
     const moved = [];
     const createdItems = [];
     const fileBindings = new Map();
     try {
+      const primaryKey = this.normalizePath(plan.primaryPath);
+      if (!options.allowAlreadyLinkedSidecars &&
+          (linkedPaths.has(primaryKey) || linkedPaths.has(this.normalizePath(plan.reuseExistingPath)))) {
+        throw new Error("Main PDF was linked after preview. Please preview again.");
+      }
       for (const sourcePath of plan.sourcePaths) {
+        const key = this.normalizePath(sourcePath);
+        if (logRecord.skipped.some(entry => entry.path === sourcePath)) continue;
+        const linked = linkedPaths.has(key);
+        if (linked && !options.allowAlreadyLinkedSidecars) {
+          logRecord.skipped.push({ path: sourcePath, reason: "already_linked_same_path" });
+          continue;
+        }
         let file;
-        if (plan.reuseExistingPath
-            && this.normalizePath(sourcePath) === this.normalizePath(plan.primaryPath)) {
-          const existing = Zotero.File.pathToFile(plan.reuseExistingPath);
+        const reusePath = linked ? sourcePath : (key === primaryKey && plan.reuseExistingPath);
+        if (reusePath) {
+          const existing = Zotero.File.pathToFile(reusePath);
           if (!existing.exists() || !existing.isFile()) {
-            throw new Error("Existing duplicate PDF disappeared before import: " + plan.reuseExistingPath);
+            throw new Error("Existing file disappeared before import: " + reusePath);
           }
           file = {
             originalPath: sourcePath,
@@ -1001,20 +1055,26 @@ ResearchLibraryPaperImporter = {
       }
 
       let parent = attachment.parentItem;
-      let recognized = !recognitionError;
-      if (!parent || parent.deleted || !parent.isRegularItem()) {
-        recognized = false;
-        parent = await this.createFallbackParent(plan, primary, attachment);
-      }
+      const fallback = !parent || parent.deleted || !parent.isRegularItem();
+      const recognized = !fallback && !recognitionError;
+      if (fallback) parent = await this.createFallbackParent(plan, primary);
       createdItems.push(parent);
-      this.recordCreatedItem(logRecord, parent, recognized ? "recognized_parent" : "fallback_parent");
+      this.recordCreatedItem(logRecord, parent, fallback ? "fallback_parent" : "recognized_parent");
+      if (fallback) {
+        attachment.parentID = parent.id;
+        await attachment.saveTx();
+      }
+      // Zotero's own recognition may auto-rename linked files before it returns.
+      if (primary.reusedExisting && attachment.getFilePath() !== primary.path) {
+        await this.renameFile(attachment, primary.originalFilename, { unique: false });
+        if (attachment.getFilePath() !== primary.path) throw new Error("Could not restore shared PDF path: " + primary.path);
+      }
       if (recognitionError) parent.addTag("needs_review");
       logRecord.recognitionError = recognitionError;
       await this.writeRunLog(runLog);
 
       const sidecarItems = [];
       for (const sidecar of sidecars) {
-        if (!options.allowAlreadyLinkedSidecars && linkedPaths.has(this.normalizePath(sidecar.path))) continue;
         const item = await Zotero.Attachments.linkFromFile({
           file: sidecar.path,
           parentItemID: parent.id,
@@ -1034,19 +1094,16 @@ ResearchLibraryPaperImporter = {
       let renamed = 0;
       if (!primary.reusedExisting) {
         const primaryName = this.makePrimaryFileName(parent, attachment);
-        if ((await attachment.renameAttachmentFile(primaryName, { unique: true, updateTitle: false })) === true) {
-          renamed++;
-        }
+        if (await this.renameFile(attachment, primaryName)) renamed++;
       }
       this.updateMovedPath(primary, attachment);
       await this.writeRunLog(runLog);
 
       const counters = {};
       for (const pair of sidecarItems) {
+        if (pair.source.reusedExisting) continue;
         const sidecarName = this.makeSidecarFileName(parent, pair.source.originalFilename || this.leafName(pair.source.path), counters);
-        if ((await pair.item.renameAttachmentFile(sidecarName, { unique: true, updateTitle: false })) === true) {
-          renamed++;
-        }
+        if (await this.renameFile(pair.item, sidecarName)) renamed++;
         this.updateMovedPath(pair.source, pair.item);
         await this.writeRunLog(runLog);
       }
@@ -1097,7 +1154,7 @@ ResearchLibraryPaperImporter = {
     }
   },
 
-  async createFallbackParent(plan, primary, attachment) {
+  async createFallbackParent(plan, primary) {
     const parsed = this.parseFallbackMetadata(plan.articleName, primary.originalFilename);
     const parent = new Zotero.Item(parsed.isThesis ? "thesis" : "journalArticle");
     parent.libraryID = Zotero.Libraries.userLibraryID;
@@ -1117,9 +1174,6 @@ ResearchLibraryPaperImporter = {
     if (parsed.isChinese) parent.addTag("Chinese");
     if (parsed.isThesis) parent.addTag("thesis");
     await parent.saveTx();
-    attachment.parentID = parent.id;
-    attachment.parentItemID = parent.id;
-    await attachment.saveTx();
     return parent;
   },
 
@@ -1216,7 +1270,7 @@ ResearchLibraryPaperImporter = {
   },
 
   async existingLinkedFilePaths() {
-    const ids = await Zotero.DB.columnQueryAsync("SELECT itemID FROM itemAttachments");
+    const ids = await Zotero.DB.columnQueryAsync("SELECT itemID FROM itemAttachments WHERE linkMode = ?", [Zotero.Attachments.LINK_MODE_LINKED_FILE]);
     const paths = [];
     for (const id of ids) {
       const item = Zotero.Items.get(id);
@@ -1228,20 +1282,27 @@ ResearchLibraryPaperImporter = {
     return paths;
   },
 
-  async buildExistingPdfIndex() {
+  async buildExistingPdfIndex(linkedFiles) {
     const bySize = new Map();
     const seen = new Set();
     const candidates = [
-      ...(await this.existingLinkedFilePaths()),
+      ...linkedFiles,
       ...this.collectFilesRecursive(this.config.destinationDir)
     ];
     for (const path of candidates) {
       const norm = this.normalizePath(path);
       if (seen.has(norm) || this.ext(path) !== ".pdf") continue;
       seen.add(norm);
-      const file = Zotero.File.pathToFile(path);
-      if (!file.exists() || !file.isFile()) continue;
-      const size = this.fileSize(path);
+      let size;
+      try {
+        const file = Zotero.File.pathToFile(path);
+        if (!file.exists() || !file.isFile()) continue;
+        size = file.fileSize;
+      } catch (e) {
+        // A synced file can disappear between directory enumeration and stat.
+        Zotero.logError(e);
+        continue;
+      }
       if (!bySize.has(size)) bySize.set(size, []);
       bySize.get(size).push(path);
     }
@@ -1253,11 +1314,11 @@ ResearchLibraryPaperImporter = {
     const candidates = hashIndex.get(size) || [];
     if (!candidates.length) return null;
     const sourceHash = await this.sha256Cached(sourcePath, hashCache);
-    if (!sourceHash) return null;
     for (const candidate of candidates) {
       if (this.normalizePath(candidate) === this.normalizePath(sourcePath)) continue;
       const candidateHash = await this.sha256Cached(candidate, hashCache);
-      if (candidateHash && candidateHash === sourceHash) {
+      if (!candidateHash) return { error: "SHA-256 check failed for candidate: " + candidate };
+      if (candidateHash === sourceHash) {
         return { reason: "same_sha256_pdf", path: candidate, sha256: sourceHash };
       }
     }
@@ -1295,6 +1356,7 @@ ResearchLibraryPaperImporter = {
 
   async sha256(path) {
     try {
+      if (IOUtils.computeHexDigest) return await IOUtils.computeHexDigest(path, "sha256");
       if (!globalThis.crypto?.subtle) return "";
       const bytes = await IOUtils.read(path);
       const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
@@ -1385,8 +1447,17 @@ ResearchLibraryPaperImporter = {
     return this.boundedFileName(this.makeBaseName(item), `_${kind}${n}`, extension);
   },
 
+  generatedSidecarKind(filename) {
+    // Zotero may add a collision suffix such as " 2" before the extension.
+    const match = this.stripExtension(filename).match(/_(Data|Table|Figure|Code|Reference|Supplement|Attachment)\d{2,}(?: \d+)?$/i);
+    return match ? match[1][0].toUpperCase() + match[1].slice(1).toLowerCase() : "";
+  },
+
   sidecarKind(filename) {
-    const lower = String(filename || "").toLowerCase();
+    const name = this.leafName(filename);
+    const kind = this.generatedSidecarKind(name);
+    if (kind) return kind;
+    const lower = name.toLowerCase();
     if (this.hasDataAttachmentMarker(lower)) return "Data";
     if (this.hasTableAttachmentMarker(lower)) return "Table";
     if (this.hasFigureAttachmentMarker(lower)) return "Figure";
@@ -1402,7 +1473,8 @@ ResearchLibraryPaperImporter = {
 
   isSidecarName(path) {
     const lower = this.leafName(path).toLowerCase();
-    return this.hasPublisherSupplementMarker(lower)
+    return !!this.generatedSidecarKind(lower)
+      || this.hasPublisherSupplementMarker(lower)
       || this.hasFigureAttachmentMarker(lower)
       || this.hasTableAttachmentMarker(lower)
       || this.hasDataAttachmentMarker(lower)
@@ -1567,14 +1639,16 @@ ResearchLibraryPaperImporter = {
     const actions = [];
     let failed = false;
     for (const moved of [...movedFiles].reverse()) {
-      if (!moved.moved) continue;
+      const restorePath = moved.reusedExisting ? moved.path : moved.originalPath;
+      let currentPath = moved.currentPath || moved.path;
       try {
         const item = fileBindings.get(moved);
-        const currentPath = item?.getFilePath?.() || moved.currentPath || moved.path;
+        currentPath = item?.getFilePath?.() || currentPath;
         const current = Zotero.File.pathToFile(currentPath);
-        const original = Zotero.File.pathToFile(moved.originalPath);
-        if (original.exists()) throw new Error("Original path is already occupied: " + original.path);
         if (!current.exists()) throw new Error("Imported file is missing: " + currentPath);
+        if (currentPath === restorePath) continue;
+        const original = Zotero.File.pathToFile(restorePath);
+        if (original.exists()) throw new Error("Original path is already occupied: " + original.path);
         current.moveTo(original.parent, original.leafName);
         moved.currentPath = original.path;
         if (moved.journalEntry) moved.journalEntry.currentPath = original.path;
@@ -1583,8 +1657,8 @@ ResearchLibraryPaperImporter = {
         failed = true;
         actions.push({
           type: "restore_file",
-          from: moved.currentPath || moved.path,
-          to: moved.originalPath,
+          from: currentPath,
+          to: restorePath,
           status: "error",
           error: String(e)
         });
@@ -1685,6 +1759,7 @@ ResearchLibraryPaperImporter = {
         `Mode: ${log.mode}`,
         `Operation records: ${records.length}`,
         `Failed/rolled back: ${failures.length}`,
+        `Manual recovery required: ${records.filter(r => r.recoveryRequired).length}`,
         "",
         "Recovery hint:",
         "Review each status and the rollback section in the JSON log before making manual changes.",
@@ -1791,20 +1866,24 @@ ResearchLibraryPaperImporter = {
     return !this.isWindows() && /^[A-Za-z]:[\\\/]/.test(String(path || ""));
   },
 
-  formatBatchResult(plans, ready, results, logPath) {
+  formatBatchResult(plans, ready, results, logPath, records = []) {
     const imported = results.reduce((n, r) => n + (r.imported || 0), 0);
     const sidecars = results.reduce((n, r) => n + (r.sidecars || 0), 0);
     const renamed = results.reduce((n, r) => n + (r.renamed || 0), 0);
     const duplicates = plans.filter((plan) => plan.duplicate).length;
     const needsReview = plans.filter((plan) => plan.error).length;
     const executionFailures = Math.max(0, ready.length - imported);
+    const skipped = results.reduce((n, r) => n + (r.logRecord?.skipped?.length || 0), 0);
     return [
       `Imported articles: ${imported}`,
       `Attached sidecars: ${sidecars}`,
+      `Skipped linked attachments: ${skipped}`,
       `Renamed files: ${renamed}`,
       `Skipped duplicates: ${duplicates}`,
-      `Needs review/errors: ${needsReview}`,
-      `Execution failures/rolled back: ${executionFailures}`,
+      `Skipped with errors: ${needsReview}`,
+      `Imported with needs_review: ${results.filter(r => !r.recognized).length}`,
+      `Execution failures: ${executionFailures}`,
+      `Manual recovery required: ${records.filter(r => r.recoveryRequired).length}`,
       `Planned ready articles: ${ready.length}`,
       "",
       `Log: ${logPath}`
@@ -1871,11 +1950,7 @@ ResearchLibraryPaperImporter = {
   },
 
   leafName(path) {
-    try {
-      return Zotero.File.pathToFile(path).leafName;
-    } catch (e) {
-      return String(path || "").split(/[\\\/]/).pop() || "";
-    }
+    return String(path || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
   },
 
   normalizePath(path) {

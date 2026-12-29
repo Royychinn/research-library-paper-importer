@@ -133,6 +133,9 @@ async function testBatchPreviewIsCompact() {
 }
 
 async function testClassifications() {
+  assert.equal(plugin.leafName("D:\\资料\\article\\"), "article");
+  assert.equal(plugin.leafName("/library/paper.pdf"), "paper.pdf");
+  assert.equal(plugin.leafName("补充材料.pdf"), "补充材料.pdf");
   assert.equal(plugin.sidecarKind("Table1.xlsx"), "Table");
   assert.equal(plugin.sidecarKind("source_data.xlsx"), "Data");
   assert.equal(plugin.sidecarKind("analysis.py"), "Code");
@@ -140,6 +143,75 @@ async function testClassifications() {
   for (const extension of [".m", ".r", ".py"]) {
     assert(plugin.config.sidecarExtensions.includes(extension));
   }
+}
+
+async function testNamedAttachmentsKeepTheirRole() {
+  const parent = { getField: () => "Paper", getCreators: () => [] };
+  const main = plugin.makePrimaryFileName(parent, { attachmentFilename: "paper.pdf" });
+  for (const [sample, kind] of [
+    ["source_data.pdf", "Data"], ["table1.pdf", "Table"], ["figure1.pdf", "Figure"],
+    ["code.pdf", "Code"], ["references.pdf", "Reference"], ["SI.pdf", "Supplement"],
+    ["extra.pdf", "Attachment"]
+  ]) {
+    const name = plugin.makeSidecarFileName(parent, sample, {});
+    assert.equal(plugin.sidecarKind(name), kind);
+    assert.equal(plugin.sidecarKind(name.replace(".pdf", " 2.pdf")), kind);
+    assert.equal(plugin.isSidecarName(name), true);
+    assert.equal(plugin.pickPrimary([name, main]).primary, main);
+    assert.equal(plugin.pickPrimaryAttachmentForRename([
+      { filename: name, size: 500 }, { filename: main, size: 100 }
+    ]).filename, main);
+  }
+  assert.equal(plugin.sidecarKind("D:\\source_data\\Paper_Table01.pdf"), "Table");
+  assert.equal(plugin.isSidecarName("Paper_Data01 analysis.pdf"), false);
+  assert.equal(plugin.pickPrimary(["A dataset_Data01.pdf", "A dataset.pdf"]).primary, "A dataset.pdf");
+  assert.equal(plugin.pickPrimaryAttachmentForRename([{ filename: "A dataset_Data01.pdf" }]), null);
+}
+
+async function testHashingAndScanCount() {
+  const batch = Object.create(plugin);
+  let scans = 0;
+  batch.existingLinkedFilePaths = async () => { scans++; return []; };
+  batch.collectFilesRecursive = () => [];
+  batch.fileSize = () => 123;
+  const sample = "C:\\Inbox\\one.pdf";
+  const hash = crypto.createHash("sha256").update("sample").digest("hex");
+  context.IOUtils.computeHexDigest = async (file, algorithm) => {
+    assert.equal(file, sample);
+    assert.equal(algorithm, "sha256");
+    return hash;
+  };
+  assert.equal(await batch.sha256(sample), hash);
+  delete context.IOUtils.computeHexDigest;
+  context.IOUtils.read = async () => Buffer.from("sample");
+  assert.equal(await batch.sha256(sample), hash);
+  delete context.IOUtils.read;
+
+  batch.sha256 = async file => file === sample ? "" : file;
+  const plans = [sample, "C:\\Inbox\\two.pdf"].map(primaryPath => ({ primaryPath }));
+  await batch.preparePlans(plans);
+  assert.match(plans[0].error, /SHA-256/);
+  assert(!plans[1].error);
+  assert.equal(scans, 1);
+
+  const pathToFile = context.Zotero.File.pathToFile;
+  context.Zotero.File.pathToFile = file => ({
+    exists: () => true, isFile: () => true,
+    get fileSize() {
+      if (file === sample) throw new Error("File disappeared");
+      return 123;
+    }
+  });
+  try {
+    const index = await batch.buildExistingPdfIndex([sample, plans[1].primaryPath]);
+    assert.deepEqual(Array.from(index.get(123)), [plans[1].primaryPath]);
+  } finally {
+    context.Zotero.File.pathToFile = pathToFile;
+  }
+
+  batch.buildExistingPdfIndex = async () => new Map([[123, [sample]]]);
+  const [unverified] = await batch.preparePlans([{ primaryPath: "C:\\Inbox\\three.pdf" }]);
+  assert.match(unverified.error, /SHA-256/);
 }
 
 async function testBoundedNames() {
@@ -248,6 +320,7 @@ async function testRecognitionFailureFallsBack() {
     attachmentFilename: "staged.pdf",
     isAttachment: () => true,
     getFilePath: () => "D:\\papers\\final.pdf",
+    saveTx: async () => {},
     renameAttachmentFile: async () => true,
     eraseTx: async () => {}
   };
@@ -419,6 +492,8 @@ async function main() {
   await testFlatInboxPdfsBecomeSeparateArticles();
   await testBatchPreviewIsCompact();
   await testClassifications();
+  await testNamedAttachmentsKeepTheirRole();
+  await testHashingAndScanCount();
   await testBoundedNames();
   await testBatchDeduplication();
   await testDiskDuplicateIsReusedButLinkedDuplicateIsSkipped();

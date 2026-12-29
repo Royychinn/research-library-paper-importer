@@ -2,11 +2,13 @@
 
 Research Library Paper Importer 是一个可配置本地路径的 Zotero 插件。它把新下载的论文正文、补充材料、图片、数据表等文件整理到指定论文目录，再作为 Zotero linked attachment 挂到同一个 Zotero 条目下。文档中的 `D:\Research_Library` 只是示例默认路径，可在插件设置页修改。
 
-当前版本：`0.8.6`
+当前版本：`0.8.7`
 
-适用 Zotero：`7–10`，当前验证目标为 Zotero `10.0.7`（Windows）；保留 Zotero 7–9 的兼容范围，本次未重新实机测试旧版本。
+适用 Zotero：`7–10`。当前验证目标为 Windows 上的 Zotero `10.0.11`，保留 Zotero 7–9 的兼容范围。
 
-`0.8.6` 更新：将兼容上限扩展到 `10.0.*`，修复导入窗口和设置页文件选择器的默认目录参数，以及设置页脚本在沙盒中的初始化和按钮绑定；增加覆盖路径字符串、取消选择、设置页加载事件的回归测试。
+`0.8.7` 优化了批量导入和文件保护。插件在预览时读取一次已有链接，确认后再核对一次，随后在本批次内记录新增链接。普通导入跳过已经链接的补充材料。重建条目时保留已链接文件的原路径。导入失败时也会尝试恢复在目标目录内改过的文件名。
+
+`0.8.6` 将兼容上限扩展到 `10.0.*`，修复了文件选择器的默认目录参数、设置页脚本初始化和按钮绑定。
 
 ## 核心原则
 
@@ -262,7 +264,7 @@ Tools -> Research Library: Rebuild Article from Existing Files...
 Tools -> Research Library: Rebuild Article from Existing Folder...
 ```
 
-Rebuild 模式会跳过重复检测，重新创建一个新的 Zotero 条目，并把所选文件挂到这个新条目下。它不会自动删除旧错误条目。确认新条目正确后，再手动删除旧条目。
+Rebuild 模式会跳过重复检测并创建新条目。原条目已链接的文件继续使用原路径，新旧条目可以共用同一个文件。其他文件仍按正常导入流程整理。确认新条目正确后，再决定是否手动删除旧条目。
 
 ### 6. 重命名已有条目的所有附件
 
@@ -281,7 +283,7 @@ Journal Name_2024_Smith_Title_Figure01.png
 Journal Name_2024_Smith_Title_Data01.xlsx
 ```
 
-多个 PDF 时，插件会优先把不含 `Supplement`、`ESM`、`MOESM`、`Appendix`、`补充`、`附件` 等标记的 PDF 当作正文；仍然有多个候选时，选择最大的 PDF 作为正文。没有本地路径或文件已丢失的附件会跳过并写入日志。
+多个 PDF 时，插件会优先把不含 `Supplement`、`ESM`、`MOESM`、`Appendix`、`补充`、`附件` 等标记的 PDF 当作正文。仍然有多个候选时，选择最大的 PDF 作为正文。再次命名时会识别 `_Data01`、`_Code01` 等已有附件后缀。多个附件共用的路径、没有本地路径或文件已丢失的附件会跳过。若有可处理的文件，日志也会记录跳过原因。
 
 ## 主 PDF 选择规则
 
@@ -465,12 +467,12 @@ thesis
 
 ## 去重规则
 
-插件对主 PDF 做 SHA256 去重。
+插件优先使用 Zotero 运行环境提供的文件摘要接口计算 SHA-256，旧环境保留原有计算方式。若主 PDF 或待比对的同大小候选文件无法计算摘要，预览会提示 `SHA-256 check failed`。本次跳过受影响的文章，保留原文件，其他文章可以继续导入。
 
 如果主 PDF 与 Zotero 已链接文件完全相同，会在预览中显示：
 
 ```text
-duplicate skipped
+Duplicate/known PDFs skipped
 ```
 
 这种情况下不会重复创建 Zotero 条目，也不会删除原文件。
@@ -490,7 +492,7 @@ D:\Research_Library\04_Workspace\tools\zotero_paper_importer_plugin\logs
 每次运行会生成：
 
 ```text
-import_YYYYMMDD_HHMMSS.json
+import_YYYYMMDD_HHMMSS_mmm.json
 latest_import_log.json
 ```
 
@@ -512,7 +514,7 @@ latest_import_log.json
 Tools -> Research Library: Show Last Import / Undo Info
 ```
 
-该功能只显示最近一次导入信息，不会自动撤销。如果要撤销，需要手动删除 Zotero 条目，并根据日志手动移动文件。
+该功能只显示最近一次导入信息，不会自动撤销。导入结果中的 `Imported with needs_review` 指已导入、题录仍需核对的文章。如果 `Manual recovery required` 大于 0，请先检查日志中 `error_recovery_required` 记录的 `rollback.actions`。如果原路径已被占用，插件会保留两份文件，避免覆盖。
 
 ## 与 Zotero linked file 的关系
 
@@ -741,6 +743,7 @@ node --check .\chrome\content\settings.js
 
 ```powershell
 node .\tests\test-paper-importer.js
+node .\tests\test-import-safety.js
 node .\tests\test-file-picker.js
 ```
 

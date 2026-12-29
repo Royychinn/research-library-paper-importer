@@ -3,9 +3,9 @@
     "research-library-paper-importer@ychin.com": {
       "updates": [
         {
-          "version": "0.8.6",
-          "update_link": "https://github.com/Royychinn/research-library-paper-importer/releases/download/v0.8.6/Research_Library_Paper_Importer.xpi",
-          "update_hash": "sha256:78467a91c13290eb8bc455cac747b99a9031bc001e2e6e812d282b7c7ae05208",
+          "version": "0.8.7",
+          "update_link": "https://github.com/Royychinn/research-library-paper-importer/releases/download/v0.8.7/Research_Library_Paper_Importer.xpi",
+          "update_hash": "sha256:33355c2bd51da4c3bdb8c1ae627f00a9e9c60f2799146f0cc7df7e8d07c4ee9b",
           "applications": {
             "zotero": {
               "strict_min_version": "6.999",

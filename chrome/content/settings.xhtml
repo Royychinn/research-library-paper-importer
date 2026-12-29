@@ -4,8 +4,16 @@
       padding: 14px 18px;
       max-width: 920px;
     }
+    #zotero-prefpane-research-library-paper-importer :is(label, description, input, checkbox, button) {
+      color: #000000;
+      opacity: 1;
+    }
+    @media (prefers-color-scheme: dark) {
+      #zotero-prefpane-research-library-paper-importer :is(label, description, input, checkbox, button) {
+        color: #ffffff;
+      }
+    }
     #zotero-prefpane-research-library-paper-importer description {
-      opacity: 0.78;
       margin-bottom: 10px;
     }
     .rl-row {
